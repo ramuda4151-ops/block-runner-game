@@ -1,0 +1,729 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="theme-color" content="#0d1b2a" />
+  <title>Block Runner</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      width: 100%; height: 100%;
+      background: #0a0a0f;
+      overflow: hidden;
+      touch-action: none;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    #wrap {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+    }
+
+    canvas {
+      display: block;
+      /* JS側でサイズを動的に設定 */
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+    }
+
+    /* ── タップヒント ── */
+    #hint {
+      position: fixed;
+      bottom: max(24px, env(safe-area-inset-bottom));
+      left: 50%;
+      transform: translateX(-50%);
+      color: rgba(255,255,255,0.45);
+      font-family: system-ui, -apple-system, sans-serif;
+      font-size: 13px;
+      letter-spacing: 0.05em;
+      pointer-events: none;
+      white-space: nowrap;
+      animation: fadeHint 3s ease-in-out forwards;
+      animation-delay: 1s;
+      opacity: 0;
+    }
+    @keyframes fadeHint {
+      0%   { opacity: 0; }
+      20%  { opacity: 1; }
+      70%  { opacity: 1; }
+      100% { opacity: 0; }
+    }
+  </style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<div id="hint">タップ / スペースキー でジャンプ</div>
+
+<script>
+/* =====================================================================
+   BLOCK RUNNER  –  スマホ対応 2D横スクロールゲーム
+   =====================================================================
+   ■ タップ / スペースキー でジャンプ
+   ■ 足場を越えながら走り続けるエンドレスループ
+   ■ 全パラメータは CONFIG で一元管理
+===================================================================== */
+
+/* =====================================================================
+   CONFIG
+===================================================================== */
+const CONFIG = {
+  /* ── 論理キャンバスサイズ (内部解像度) ─── */
+  // 実際の表示サイズはウィンドウに合わせてスケーリングされます
+  LOGIC_W: 480,
+  LOGIC_H: 270,
+
+  /* ── 物理 ─────────────────────────────── */
+  GRAVITY:           0.46,   // 重力加速度
+  JUMP_POWER:       -12.2,   // ジャンプ初速 (負 = 上向き)
+  RUN_SPEED:         3.5,    // 走行速度 px/frame
+  SCROLL_SPEED:      3.5,    // 背景スクロール速度
+
+  /* ── 足場 ─────────────────────────────── */
+  PLATFORM_MIN_GAP:   80,    // 足場間の最小距離 px
+  PLATFORM_MAX_GAP:  145,    // 足場間の最大距離 px
+  PLATFORM_MIN_W:     50,    // 足場の最小幅 px
+  PLATFORM_MAX_W:    115,    // 足場の最大幅 px
+  PLATFORM_H:         10,    // 足場の高さ px
+  PLATFORM_COUNT:     14,    // 維持する足場の数
+  PLATFORM_MIN_ELEV:  22,    // 地面からの最低高さ px
+  PLATFORM_MAX_ELEV:  52,    // 地面からの最高高さ px
+
+  /* ── 地面 ─────────────────────────────── */
+  GROUND_H: 28,
+
+  /* ── キャラクター ─────────────────────── */
+  CHAR_W:  16,
+  CHAR_H:  20,
+  CHAR_X:  65,
+
+  /* ── ジャンプ自動判定 ─────────────────── */
+  AUTO_JUMP_DIST:    55,     // 足場の手前何pxで自動ジャンプするか
+
+  /* ── 操作モード ───────────────────────── */
+  // true = タップ/スペースで手動ジャンプ
+  // false = 自動デモ (背景素材モード)
+  MANUAL_MODE: true,
+
+  /* ── 視覚 ─────────────────────────────── */
+  SKY_TOP:    '#0d1b2a',
+  SKY_MID:    '#1a2744',
+  SKY_BOT:    '#0d1117',
+  STAR_COUNT:       55,
+  CLOUD_COUNT:       4,
+  MOUNTAIN_COUNT:    5,
+
+  /* ── リセット ─────────────────────────── */
+  FALL_RESET_DELAY:  50,
+};
+
+/* =====================================================================
+   UTILITY
+===================================================================== */
+const rand    = (a, b) => Math.random() * (b - a) + a;
+const randInt = (a, b) => Math.floor(rand(a, b + 1));
+const clamp   = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+/* =====================================================================
+   CANVAS & SCALING
+===================================================================== */
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+
+// 論理サイズ (内部解像度)
+const LW = CONFIG.LOGIC_W;
+const LH = CONFIG.LOGIC_H;
+canvas.width  = LW;
+canvas.height = LH;
+
+// ウィンドウに合わせてスケーリング
+function resizeCanvas() {
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const scale = Math.min(vw / LW, vh / LH);
+  canvas.style.width  = Math.floor(LW * scale) + 'px';
+  canvas.style.height = Math.floor(LH * scale) + 'px';
+}
+resizeCanvas();
+window.addEventListener('resize', resizeCanvas);
+window.addEventListener('orientationchange', () => setTimeout(resizeCanvas, 200));
+
+const GROUND_Y = LH - CONFIG.GROUND_H;
+const TILE = 10;
+
+/* =====================================================================
+   COLOR PALETTE
+===================================================================== */
+const PAL = {
+  grass_top:   '#6ab04c',
+  grass_hi:    '#7dc95a',
+  grass_mid:   '#5a9a3a',
+  grass_edge:  '#4a8a2a',
+  dirt:        '#9b6b3a',
+  dirt_dark:   '#7a4e28',
+  dirt_light:  '#b07a48',
+  stone:       '#8a8a8a',
+  stone_dark:  '#6a6a6a',
+  stone_light: '#aaaaaa',
+  stone_crack: '#555555',
+  skin:        '#e8b87c',
+  skin_dark:   '#c8944c',
+  hair:        '#4a3020',
+  hair_hi:     '#6a4830',
+  shirt:       '#2e6cc7',
+  shirt_dark:  '#1e4e99',
+  pants:       '#2a3a7a',
+  pants_dark:  '#1a2a5a',
+  shoe:        '#2a1a0e',
+  eye:         '#1a1a1a',
+  cloud:       'rgba(200,220,255,0.13)',
+  mountain_a:  '#1a2d4a',
+  mountain_b:  '#122038',
+  mountain_c:  '#0e1828',
+  dust_a:      'rgba(200,160,80,0.7)',
+  dust_b:      'rgba(160,120,60,0.5)',
+  bedrock:     '#1a0e08',
+};
+
+/* =====================================================================
+   STARS
+===================================================================== */
+const stars = Array.from({ length: CONFIG.STAR_COUNT }, () => ({
+  x: rand(0, LW), y: rand(0, LH * 0.7),
+  r: rand(0.4, 1.4),
+  alpha: rand(0.2, 0.9),
+  phase: rand(0, Math.PI * 2),
+}));
+
+/* =====================================================================
+   MOUNTAINS
+===================================================================== */
+function makeMountain(x) {
+  const tier = randInt(0, 2);
+  return {
+    x: x !== undefined ? x : rand(0, LW),
+    w: rand(70, 160), h: rand(35, 90),
+    col: [PAL.mountain_a, PAL.mountain_b, PAL.mountain_c][tier],
+    spd: CONFIG.SCROLL_SPEED * (0.1 + tier * 0.04),
+  };
+}
+const mountains = Array.from({ length: CONFIG.MOUNTAIN_COUNT }, () => makeMountain());
+
+/* =====================================================================
+   CLOUDS
+===================================================================== */
+function makeCloud(x) {
+  return {
+    x: x !== undefined ? x : rand(0, LW),
+    y: rand(10, LH * 0.42), w: rand(45, 110), h: rand(14, 28),
+    spd: CONFIG.SCROLL_SPEED * 0.28,
+  };
+}
+const clouds = Array.from({ length: CONFIG.CLOUD_COUNT }, () => makeCloud());
+
+/* =====================================================================
+   PLATFORMS
+===================================================================== */
+function makePlatform(x) {
+  const w    = randInt(CONFIG.PLATFORM_MIN_W, CONFIG.PLATFORM_MAX_W);
+  const elev = randInt(CONFIG.PLATFORM_MIN_ELEV, CONFIG.PLATFORM_MAX_ELEV);
+  const y    = GROUND_Y - elev - CONFIG.PLATFORM_H;
+  const type = elev > 38 ? 'stone' : 'grass';
+  return { x, y, w, h: CONFIG.PLATFORM_H, type };
+}
+
+const platforms = [];
+let nextPlatformX = LW * 0.55;
+for (let i = 0; i < CONFIG.PLATFORM_COUNT; i++) {
+  platforms.push(makePlatform(nextPlatformX));
+  const last = platforms[platforms.length - 1];
+  nextPlatformX += last.w + randInt(CONFIG.PLATFORM_MIN_GAP, CONFIG.PLATFORM_MAX_GAP);
+}
+
+/* =====================================================================
+   DUST PARTICLES
+===================================================================== */
+const dust = [];
+function spawnDust(x, y, n = 5) {
+  for (let i = 0; i < n; i++) {
+    dust.push({
+      x, y,
+      vx: rand(-2, 2), vy: rand(-3, -0.4),
+      life: 1, r: rand(1.5, 4),
+      col: Math.random() > 0.5 ? PAL.dust_a : PAL.dust_b,
+    });
+  }
+}
+
+/* =====================================================================
+   CHARACTER
+===================================================================== */
+const char = {
+  x: CONFIG.CHAR_X,
+  y: GROUND_Y - CONFIG.CHAR_H,
+  vy: 0,
+  onGround: true,
+  frame: 0, frameTimer: 0,
+  state: 'run',   // 'run' | 'jump' | 'fall' | 'dead'
+  deadTimer: 0,
+  flashTimer: 0,
+  squash: 1, stretch: 1,
+  landShake: 0,
+  // ジャンプ入力バッファ (タップ後少し余裕を持たせる)
+  jumpBuffer: 0,
+};
+
+/* =====================================================================
+   WORLD
+===================================================================== */
+let worldX = 0;
+let groundOffset = 0;
+
+// スコア (走行距離)
+let score = 0;
+let bestScore = 0;
+
+/* =====================================================================
+   INPUT  (タップ / キーボード)
+===================================================================== */
+let jumpPressed = false;
+
+function handleJump() {
+  if (char.state === 'dead') return;
+  if (char.onGround) {
+    doJump();
+  } else {
+    // 空中タップ → ジャンプバッファに積む (着地後に発動)
+    char.jumpBuffer = 12;
+  }
+}
+
+// タッチ
+window.addEventListener('touchstart', (e) => {
+  e.preventDefault();
+  handleJump();
+}, { passive: false });
+
+// マウスクリック
+window.addEventListener('mousedown', (e) => {
+  handleJump();
+});
+
+// キーボード (スペース / 上矢印)
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') {
+    e.preventDefault();
+    handleJump();
+  }
+});
+
+/* =====================================================================
+   JUMP / RESET
+===================================================================== */
+function doJump() {
+  char.vy       = CONFIG.JUMP_POWER;
+  char.onGround = false;
+  char.state    = 'jump';
+  char.stretch  = 1.22;
+  char.squash   = 0.88;
+  spawnDust(char.x + CONFIG.CHAR_W / 2, char.y + CONFIG.CHAR_H, 6);
+}
+
+function autoJump() {
+  if (!char.onGround) return;
+  let nearest = null, nearestDist = Infinity;
+  for (const p of platforms) {
+    const sx = p.x - worldX;
+    const dist = sx - (char.x + CONFIG.CHAR_W);
+    if (dist > -CONFIG.CHAR_W * 2 && dist < LW * 0.55 && dist < nearestDist) {
+      nearestDist = dist; nearest = p;
+    }
+  }
+  if (!nearest) return;
+  const dist = (nearest.x - worldX) - (char.x + CONFIG.CHAR_W);
+  if (dist < CONFIG.AUTO_JUMP_DIST && dist > -CONFIG.CHAR_W) doJump();
+}
+
+function resetGame() {
+  char.x = CONFIG.CHAR_X;
+  char.y = GROUND_Y - CONFIG.CHAR_H;
+  char.vy = 0; char.onGround = true;
+  char.state = 'run'; char.deadTimer = 0;
+  char.flashTimer = 18; char.squash = 1; char.stretch = 1;
+  char.landShake = 0; char.jumpBuffer = 0;
+  worldX = 0; groundOffset = 0;
+  if (score > bestScore) bestScore = score;
+  score = 0;
+
+  platforms.length = 0;
+  nextPlatformX = LW * 0.55;
+  for (let i = 0; i < CONFIG.PLATFORM_COUNT; i++) {
+    platforms.push(makePlatform(nextPlatformX));
+    const last = platforms[platforms.length - 1];
+    nextPlatformX += last.w + randInt(CONFIG.PLATFORM_MIN_GAP, CONFIG.PLATFORM_MAX_GAP);
+  }
+}
+
+/* =====================================================================
+   UPDATE
+===================================================================== */
+function update() {
+  if (char.state === 'dead') {
+    char.deadTimer++;
+    char.vy += CONFIG.GRAVITY;
+    char.y  += char.vy;
+    if (char.deadTimer > CONFIG.FALL_RESET_DELAY) resetGame();
+    return;
+  }
+
+  worldX += CONFIG.RUN_SPEED;
+  score = Math.floor(worldX / 10);
+
+  char.vy += CONFIG.GRAVITY;
+  char.y  += char.vy;
+
+  // 地面衝突
+  const groundTop = GROUND_Y - CONFIG.CHAR_H;
+  if (char.y >= groundTop) {
+    char.y = groundTop;
+    if (char.vy > 2 && !char.onGround) {
+      char.squash = 0.65; char.stretch = 1.18;
+      char.landShake = 5;
+      spawnDust(char.x + CONFIG.CHAR_W / 2, char.y + CONFIG.CHAR_H, 5);
+    }
+    char.vy = 0; char.onGround = true;
+    if (char.state !== 'run') char.state = 'run';
+  }
+
+  // 足場衝突
+  let onPlatform = false;
+  for (const p of platforms) {
+    const px = p.x - worldX;
+    const prevBottom = char.y + CONFIG.CHAR_H - char.vy;
+    const currBottom = char.y + CONFIG.CHAR_H;
+    if (
+      char.x + CONFIG.CHAR_W - 3 > px &&
+      char.x + 3 < px + p.w &&
+      prevBottom <= p.y + 4 &&
+      currBottom >= p.y
+    ) {
+      char.y = p.y - CONFIG.CHAR_H;
+      if (char.vy > 2 && !char.onGround) {
+        char.squash = 0.68; char.stretch = 1.14;
+        char.landShake = 4;
+        spawnDust(char.x + CONFIG.CHAR_W / 2, char.y + CONFIG.CHAR_H, 4);
+      }
+      char.vy = 0; char.onGround = true; onPlatform = true;
+      if (char.state !== 'run') char.state = 'run';
+    }
+  }
+
+  if (!onPlatform && char.y < groundTop - 2) {
+    char.onGround = false;
+    if (char.state === 'run') char.state = 'fall';
+  }
+
+  // 落下死亡
+  if (char.y > LH + 40) {
+    char.state = 'dead'; char.deadTimer = 0; return;
+  }
+
+  // ジャンプバッファ処理
+  if (char.jumpBuffer > 0) {
+    char.jumpBuffer--;
+    if (char.onGround) { doJump(); char.jumpBuffer = 0; }
+  }
+
+  // 自動ジャンプ (手動モード時は自動ジャンプしない)
+  if (!CONFIG.MANUAL_MODE) autoJump();
+
+  // スクワッシュ/ストレッチ復元
+  char.squash  += (1 - char.squash)  * 0.18;
+  char.stretch += (1 - char.stretch) * 0.18;
+  if (char.flashTimer > 0) char.flashTimer--;
+  if (char.landShake  > 0) char.landShake--;
+
+  // 走りアニメ
+  char.frameTimer++;
+  if (char.frameTimer >= (char.state === 'run' ? 5 : 99)) {
+    char.frame = (char.frame + 1) % 4;
+    char.frameTimer = 0;
+  }
+
+  // 足場再生成
+  for (let i = platforms.length - 1; i >= 0; i--) {
+    if (platforms[i].x - worldX + platforms[i].w < -60) {
+      platforms.splice(i, 1);
+      const last = platforms[platforms.length - 1];
+      const newX = last.x + last.w + randInt(CONFIG.PLATFORM_MIN_GAP, CONFIG.PLATFORM_MAX_GAP);
+      platforms.push(makePlatform(newX));
+    }
+  }
+
+  // ダスト更新
+  for (let i = dust.length - 1; i >= 0; i--) {
+    const d = dust[i];
+    d.x += d.vx; d.y += d.vy; d.vy += 0.18; d.vx *= 0.92; d.life -= 0.055;
+    if (d.life <= 0) dust.splice(i, 1);
+  }
+
+  // 雲
+  for (const c of clouds) {
+    c.x -= c.spd;
+    if (c.x + c.w < 0) { c.x = LW + rand(20, 80); c.y = rand(10, LH * 0.42); c.w = rand(45, 110); }
+  }
+
+  // 山
+  for (const m of mountains) {
+    m.x -= m.spd;
+    if (m.x + m.w < 0) { m.x = LW + rand(0, 100); m.h = rand(35, 90); m.w = rand(70, 160); }
+  }
+
+  groundOffset = (groundOffset + CONFIG.SCROLL_SPEED) % TILE;
+}
+
+/* =====================================================================
+   DRAW HELPERS
+===================================================================== */
+const r = Math.round;
+
+function pxRect(x, y, w, h, col) {
+  ctx.fillStyle = col;
+  ctx.fillRect(r(x), r(y), Math.max(1, r(w)), Math.max(1, r(h)));
+}
+
+function drawGrassBlock(x, y, w, h) {
+  const gH = Math.max(3, r(h * 0.28));
+  pxRect(x, y + gH, w, h - gH, PAL.dirt);
+  ctx.fillStyle = PAL.dirt_dark;
+  for (let tx = r(x) + 2; tx < r(x + w) - 1; tx += 5) {
+    for (let ty = r(y + gH) + 2; ty < r(y + h) - 1; ty += 4) ctx.fillRect(tx, ty, 1, 1);
+  }
+  pxRect(x, y, w, gH, PAL.grass_top);
+  pxRect(x, y, w, 1, PAL.grass_hi);
+  pxRect(x, y + gH - 1, w, 1, PAL.grass_edge);
+  ctx.fillStyle = PAL.grass_mid;
+  for (let tx = r(x) + 1; tx < r(x + w) - 1; tx += 4) ctx.fillRect(tx, r(y), 1, 2);
+}
+
+function drawStoneBlock(x, y, w, h) {
+  pxRect(x, y, w, h, PAL.stone);
+  pxRect(x, y, w, 1, PAL.stone_light);
+  pxRect(x, y, 1, h, PAL.stone_light);
+  pxRect(x, y + h - 1, w, 1, PAL.stone_dark);
+  pxRect(x + w - 1, y, 1, h, PAL.stone_dark);
+  ctx.fillStyle = PAL.stone_crack;
+  const tw = Math.max(TILE, r(w / Math.round(w / TILE)));
+  for (let tx = r(x) + tw; tx < r(x + w) - 1; tx += tw) ctx.fillRect(tx, r(y) + 1, 1, r(h) - 2);
+}
+
+function drawCloud(x, y, w, h) {
+  ctx.fillStyle = PAL.cloud;
+  const bw = r(w / 3);
+  ctx.fillRect(r(x), r(y + h * 0.4), r(w), r(h * 0.6));
+  ctx.fillRect(r(x + bw * 0.5), r(y), r(bw * 2), r(h * 0.7));
+}
+
+function drawMountain(x, y, w, h, col) {
+  ctx.fillStyle = col;
+  ctx.beginPath();
+  ctx.moveTo(r(x), r(y));
+  ctx.lineTo(r(x + w / 2), r(y - h));
+  ctx.lineTo(r(x + w), r(y));
+  ctx.closePath();
+  ctx.fill();
+}
+
+/* =====================================================================
+   DRAW CHARACTER
+===================================================================== */
+function drawCharacter() {
+  const cw = CONFIG.CHAR_W;
+  const ch = CONFIG.CHAR_H;
+  const shakeX = char.landShake > 0 ? (Math.random() - 0.5) * 0.8 : 0;
+
+  ctx.save();
+  const sx = 2 - char.squash * char.stretch;
+  const sy = char.squash * char.stretch;
+  ctx.translate(r(char.x + shakeX + cw / 2), r(char.y + ch));
+  ctx.scale(sx, sy);
+  ctx.translate(-cw / 2, -ch);
+
+  const f = char.frame;
+  const isRun = char.state === 'run';
+  const legSwing = isRun ? [0, 4, 0, -4][f] : 0;
+  const armSwing = isRun ? [-3, 1, 3, -1][f] : 0;
+
+  // 足
+  pxRect(1,      ch - 7,            5, 7, PAL.pants);
+  pxRect(1,      ch - 7 + legSwing, 5, 7, PAL.pants);
+  pxRect(0,      ch - 2,            6, 3, PAL.shoe);
+  pxRect(cw - 6, ch - 7 - legSwing, 5, 7, PAL.pants);
+  pxRect(cw - 7, ch - 2,            6, 3, PAL.shoe);
+
+  // 胴体
+  pxRect(1, ch - 13, cw - 2, 7, PAL.shirt);
+  pxRect(1, ch - 13, cw - 2, 1, PAL.shirt_dark);
+  pxRect(r(cw / 2) - 1, ch - 12, 1, 5, PAL.shirt_dark);
+
+  // 腕
+  pxRect(-3, ch - 13 + armSwing,  4, 6, PAL.shirt);
+  pxRect(cw - 1, ch - 13 - armSwing, 4, 6, PAL.shirt);
+
+  // 頭
+  const headH = ch - 13;
+  pxRect(2, 1, cw - 4, headH - 1, PAL.skin);
+  pxRect(2, 1, cw - 4, 3, PAL.hair);
+  pxRect(2, 1, 2, headH - 2, PAL.hair);
+  pxRect(3, 1, 2, 2, PAL.hair_hi);
+  pxRect(cw - 7, 5, 3, 3, PAL.eye);
+  pxRect(cw - 6, 6, 1, 1, '#fff');
+  pxRect(cw - 6, headH - 3, 3, 1, PAL.skin_dark);
+
+  ctx.restore();
+
+  if (char.flashTimer > 0) {
+    ctx.save();
+    ctx.globalAlpha = (char.flashTimer / 18) * 0.5;
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(r(char.x), r(char.y), cw, ch);
+    ctx.restore();
+  }
+}
+
+/* =====================================================================
+   DRAW HUD
+===================================================================== */
+function drawHUD() {
+  // スコア表示
+  ctx.save();
+  ctx.font = 'bold 9px monospace';
+  ctx.textBaseline = 'top';
+
+  // 距離
+  const scoreStr = String(score).padStart(5, '0');
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.fillRect(LW - 62, 6, 56, 12);
+  ctx.fillStyle = 'rgba(255,255,255,0.7)';
+  ctx.fillText('DIST ' + scoreStr, LW - 60, 8);
+
+  // ベスト
+  if (bestScore > 0) {
+    const bestStr = String(bestScore).padStart(5, '0');
+    ctx.fillStyle = 'rgba(0,0,0,0.3)';
+    ctx.fillRect(LW - 62, 20, 56, 12);
+    ctx.fillStyle = 'rgba(255,220,80,0.65)';
+    ctx.fillText('BEST ' + bestStr, LW - 60, 22);
+  }
+
+  ctx.restore();
+
+  // 死亡時メッセージ
+  if (char.state === 'dead') {
+    const alpha = clamp(char.deadTimer / CONFIG.FALL_RESET_DELAY, 0, 1);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(0, 0, LW, LH);
+
+    ctx.globalAlpha = alpha;
+    ctx.font = 'bold 14px monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText('GAME OVER', LW / 2, LH / 2 - 10);
+    ctx.font = '8px monospace';
+    ctx.fillStyle = 'rgba(255,255,255,0.7)';
+    ctx.fillText('tap to restart', LW / 2, LH / 2 + 8);
+    ctx.restore();
+  }
+}
+
+/* =====================================================================
+   DRAW SCENE
+===================================================================== */
+function draw() {
+  const t = Date.now() * 0.001;
+
+  // 空
+  const grad = ctx.createLinearGradient(0, 0, 0, LH);
+  grad.addColorStop(0,    CONFIG.SKY_TOP);
+  grad.addColorStop(0.55, CONFIG.SKY_MID);
+  grad.addColorStop(1,    CONFIG.SKY_BOT);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, LW, LH);
+
+  // 星
+  for (const s of stars) {
+    const a = s.alpha * (0.5 + 0.5 * Math.sin(t * 1.2 + s.phase));
+    ctx.globalAlpha = a;
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(r(s.x), r(s.y), r(s.r), r(s.r));
+  }
+  ctx.globalAlpha = 1;
+
+  // 山
+  for (const m of mountains) drawMountain(m.x, GROUND_Y - 4, m.w, m.h, m.col);
+
+  // 雲
+  for (const c of clouds) drawCloud(c.x, c.y, c.w, c.h);
+
+  // 地面
+  const tileCount = Math.ceil(LW / TILE) + 3;
+  for (let i = 0; i < tileCount; i++) {
+    drawGrassBlock(i * TILE - groundOffset, GROUND_Y, TILE, CONFIG.GROUND_H);
+  }
+  pxRect(0, GROUND_Y + CONFIG.GROUND_H, LW, LH - GROUND_Y - CONFIG.GROUND_H, PAL.bedrock);
+
+  // 足場
+  for (const p of platforms) {
+    const px = p.x - worldX;
+    if (px + p.w < -10 || px > LW + 10) continue;
+    p.type === 'stone' ? drawStoneBlock(px, p.y, p.w, p.h) : drawGrassBlock(px, p.y, p.w, p.h);
+    ctx.fillStyle = 'rgba(0,0,0,0.2)';
+    ctx.fillRect(r(px + 2), r(p.y + p.h), r(p.w - 2), 3);
+  }
+
+  // ダスト
+  for (const d of dust) {
+    ctx.globalAlpha = d.life * 0.75;
+    ctx.fillStyle = d.col;
+    ctx.fillRect(r(d.x - d.r), r(d.y - d.r), r(d.r * 2), r(d.r * 2));
+  }
+  ctx.globalAlpha = 1;
+
+  // キャラクター
+  drawCharacter();
+
+  // HUD
+  drawHUD();
+
+  // ビネット
+  const vg = ctx.createRadialGradient(LW / 2, LH / 2, LH * 0.2, LW / 2, LH / 2, LH * 0.8);
+  vg.addColorStop(0, 'rgba(0,0,0,0)');
+  vg.addColorStop(1, 'rgba(0,0,0,0.42)');
+  ctx.fillStyle = vg;
+  ctx.fillRect(0, 0, LW, LH);
+}
+
+/* =====================================================================
+   MAIN LOOP
+===================================================================== */
+function loop() {
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+loop();
+</script>
+</body>
+</html>
